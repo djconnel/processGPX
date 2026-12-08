@@ -1,0 +1,307 @@
+#! /usr/bin/env perl
+#
+# btjson_to_cols: like gpx_to_cols, but reads Biketerra JSON (BTJSON) route files
+#
+# outputs one row per point with columns lat, lon, z (elevation), terrain (terrain height),
+# sBT (distance stored in the file), dx, dy, s (distance calculated as in gpx_to_cols), dir,
+# nSegment, nTrack, plus one column per annotation type found in the files: 1 if the annotation
+# applies to the point, else 0.  As in processGPX, an annotation applies to the interval following
+# a point: a point is annotated if start <= (point distance) < end (wrapping around the S/F of
+# loops), and on point-to-point routes the last point takes the annotations of the previous point.
+#
+use strict;
+use POSIX qw(floor);
+use JSON::PP;
+use Getopt::Long;
+
+my $pi          = atan2(0, -1);
+my $twopi       = 2 * $pi;
+my $rEarth      = 20037392 / $pi;
+my $deg2rad     = $pi / 180;
+my $rad2deg     = 180 / $pi;
+my $lat2y       = $rEarth * $deg2rad;
+my $lsmooth = 0;
+my $linterpolate = 0;
+my $fnflag = 0;
+my $indexFlag = 0;
+my $verbose = 0;
+my $t0 = 0;
+my $n0 = 0;
+my @ds = ();
+
+
+GetOptions (
+            "fnflag"        => \$fnflag,
+            "smooth=f"      => \$lsmooth,
+            "interpolate=f" => \$linterpolate,
+            "index"         => \$indexFlag,
+            "verbose"       => \$verbose,
+            "t0=i"          => \$t0,
+            "n0=i"          => \$n0,
+            "ds=f{1,100}"   => \@ds,
+           )
+  or die("$0: ERROR processing command line options\n");
+
+my @files = @ARGV;
+@files = ("-") unless (@files);
+
+my %map_label =
+  (
+   ele   => "z",
+   lon   => "lon",
+  );
+
+# deg-based trig functions
+sub cosdeg {
+  return cos($deg2rad * shift);
+}
+
+sub latlngDistance {
+  my $p1 = shift;
+  my $p2 = shift;
+  my $lat1 = $deg2rad * $p1->{lat};
+  my $lat2 = $deg2rad * $p2->{lat};
+  my $lng1 = $deg2rad * $p1->{lon};
+  my $lng2 = $deg2rad * $p2->{lon};
+  my $dlng = $lng2 - $lng1;
+  my $dlat = $lat2 - $lat1;
+  my $a = sin($dlat / 2) ** 2 + cos($lat1) * cos($lat2) * sin($dlng / 2) ** 2;
+  my $d = 2 * $rEarth * atan2( sqrt($a), sqrt(1-$a) );
+  return $d;
+}
+
+# read a BTJSON file: returns the decoded data
+sub loadBTJSON {
+  my $f = shift;
+  local $/ = undef;
+  my $s;
+  if ( $f eq "-" ) {
+    $s = <STDIN>;
+  } else {
+    open my $fp, "<", $f or die("ERROR opening file $f\n");
+    $s = <$fp>;
+    close $fp;
+  }
+  my $data = JSON::PP->new->allow_nonref->decode($s);
+  die("ERROR: no points found in Biketerra JSON file $f\n")
+    unless ( (ref $data->{points} eq "ARRAY") && @{$data->{points}} );
+  return $data;
+}
+
+# read all files first, so every file is output with the same annotation columns
+my @routes;
+my %annotationTypes;
+for my $f ( @files ) {
+  unless ($f eq "-") {
+    die("ERROR: no file $f\n")
+      unless (-e $f);
+    unless (-s $f) {
+      warn("skipping empty file $f\n");
+      next;
+    }
+  }
+  warn("processing file $f\n");
+  my $data = loadBTJSON($f);
+  for my $a ( @{$data->{annotations} // []} ) {
+    $annotationTypes{$a->[0]} ++;
+  }
+  push @routes, $data;
+}
+my @annotationCols = sort keys %annotationTypes;
+
+my $fn = 0;
+
+# these are defined once, to make sure all files line up
+my @cols;
+my @header;
+
+for my $route ( @routes ) {
+  my %varcount;
+  my @data;
+
+  my $ds = 0;
+  if (scalar(@ds) <= $fn) {
+    $ds = 0;
+  } elsif (scalar(@ds) == 1) {
+    $ds = $ds[0];
+  } else {
+    $ds = $ds[$fn];
+  }
+
+  $fn ++;
+
+  my $points = $route->{points};
+  my $isLoop = $route->{isLoop} ? 1 : 0;
+  my $annotations = $route->{annotations} // [];
+  warn("title = ", $route->{title} // "", ", isLoop = $isLoop, points = ", scalar(@$points),
+       ", annotations = ", scalar(@$annotations), "\n") if ($verbose);
+
+  # a BTJSON file is a single track with a single segment
+  my $nTrack = 1;
+  my $nSegment = 1;
+  my $lat0  = $points->[0]->[0];
+  my $lon0  = $points->[0]->[1];
+  my $clat0 = cosdeg($lat0);
+  my $pPrev;
+  my $s = $ds;
+  for my $q ( @$points ) {
+    my ($lat, $lon, $ele, $sBT, $terrain) = @$q;
+    my %var = ( lat=> $lat, lon=> $lon, ele=> $ele );
+    $var{sBT} = $sBT if (defined $sBT);
+    $var{terrain} = $terrain if (defined $terrain);
+    $var{nSegment} = $nSegment;
+    $var{nTrack} = $nTrack;
+    $var{dx} = $lat2y * ($var{lon} - $lon0) * $clat0;
+    $var{dy} = $lat2y * ($var{lat} - $lat0);
+    $s += latlngDistance($pPrev, \%var) if (defined $pPrev);
+    $pPrev = \%var;
+    $var{s} = $s;
+
+    # annotations, using the distances stored in the file
+    for my $type ( @annotationCols ) {
+      $var{$type} = 0;
+    }
+    if (defined $sBT) {
+      for my $a ( @$annotations ) {
+        my ($type, $start, $end) = @$a;
+        my $on = ($start <= $end) ?
+          (($sBT >= $start) && ($sBT < $end)) :
+          (($sBT >= $start) || ($sBT < $end));   # wraps around the S/F of a loop
+        $var{$type} = 1 if ($on);
+      }
+    }
+    push @data, \%var;
+
+    for my $k (keys %var) {
+      $varcount{$k} ++;
+    }
+  }
+
+  # on point to point routes, the last point gets the annotations of the previous point
+  if ( (! $isLoop) && (@data > 1) ) {
+    for my $type ( @annotationCols ) {
+      $data[-1]->{$type} = $data[-2]->{$type};
+    }
+  }
+
+  warn("total course distance = ", $data[-1]->{s} / 1000, " km\n") if ($verbose);
+
+  # interpolation if requested
+  if ( @data && ($linterpolate > 0) ) {
+    my %isAnnotation = map { $_ => 1 } @annotationCols;
+    my @dataNew = ();
+    for my $i ( 0 .. $#data - 1 ) {
+      my $d1 = $data[$i];
+      push @dataNew, $d1;
+      my $d2 = $data[$i + 1];
+      my $x1 = $d1->{dx};
+      my $y1 = $d1->{dy};
+      my $x2 = $d2->{dx};
+      my $y2 = $d2->{dy};
+      my $ds = sqrt( ($x1 - $x2) ** 2 + ($y1 - $y2) ** 2 );
+      my $npoints = int( $ds / $linterpolate + 0.5);
+      # interpolate points: annotations, segment and track are those of the earlier point
+      for my $n ( 1 .. $npoints - 1 ) {
+        my %var = ();
+        for my $k ( keys %$d1 ) {
+          if ( (! defined $d1->{$k}) || (! defined $d2->{$k}) ) {
+            $var{$k} = undef;
+          } elsif ( $isAnnotation{$k} || ($k eq "nSegment") || ($k eq "nTrack") ) {
+            $var{$k} = $d1->{$k};
+          } else {
+            $var{$k} = ($d1->{$k} * ($npoints - $n) + $d2->{$k} * $n) / $npoints;
+          }
+        }
+        push @dataNew, {%var};
+      }
+    }
+    push @dataNew, $data[-1];
+    @data = @dataNew;
+  }
+
+  # smooth xy, y values
+  if ( $lsmooth > 0 ) {
+    my $lsmooth2 = $lsmooth ** 2;
+    my $dx2max = 9 * $lsmooth2;
+    my $dxsmoothprev;
+    my $dysmoothprev;
+    $s = $ds;   # distance along the smoothed course
+    for my $i ( 0 .. $#data ) {
+      my $j = $i;
+      $j --
+        while (($j > 0) &&
+               ((($data[$j - 1]->{dx} - $data[$i]->{dx}) ** 2 + ($data[$j - 1]->{dy} - $data[$i]->{dy}) ** 2) < $dx2max)
+              );
+      my $k = $i;
+      $k ++
+        while (($k < $#data) &&
+               ((($data[$k + 1]->{dx} - $data[$i]->{dx}) ** 2 + ($data[$k + 1]->{dy} - $data[$i]->{dy}) ** 2) < $dx2max)
+              );
+      my $sumx = 0;
+      my $sumy = 0;
+      my $sumz = 0;
+      my $sumw = 0;
+      for my $ii ( $j .. $k ) {
+        my $w = exp(-(($data[$ii]->{dx} - $data[$i]->{dx}) ** 2 + ($data[$ii]->{dy} - $data[$i]->{dy}) ** 2) / (2 * $lsmooth2));
+        $sumx += $data[$ii]->{dx} * $w;
+        $sumy += $data[$ii]->{dy} * $w;
+        $sumz += $data[$ii]->{ele}  * $w;
+        $sumw += $w;
+      }
+      $data[$i]->{dxsmooth} = $sumx / $sumw;
+      $data[$i]->{dysmooth} = $sumy / $sumw;
+      $data[$i]->{zsmooth}  = $sumz / $sumw;
+      $varcount{dxsmooth} ++;
+      $varcount{dysmooth} ++;
+      $varcount{zsmooth} ++;
+      $s += sqrt( ($data[$i]->{dxsmooth} - $dxsmoothprev) ** 2 + ($data[$i]->{dysmooth} - $dysmoothprev) ** 2 )
+        if ( (defined $dxsmoothprev) && (defined $dysmoothprev) );
+      $data[$i]->{s} = $s;
+      $dxsmoothprev = $data[$i]->{dxsmooth};
+      $dysmoothprev = $data[$i]->{dysmooth};
+    }
+  }
+
+  # add direction: direction from the previous point (none for the first point)
+  my $dirPrev;
+  for my $n ( 1 .. $#data ) {
+    my $d     = $data[$n];
+    my $dPrev = $data[$n - 1];
+    my $dx = $d->{dx} - $dPrev->{dx};
+    my $dy = $d->{dy} - $dPrev->{dy};
+    my $dir = atan2($dy,$dx);
+    $dir -= $twopi * floor(0.5 + ($dir - $dirPrev) / $twopi) if (defined $dirPrev);
+    $d->{dir} = $rad2deg * $dir;
+    $dirPrev = $dir;
+    $varcount{dir} ++;
+  }
+
+  # columns: point fields in sorted order, then the annotation columns
+  unless (@cols) {
+    my %isAnnotation = map { $_ => 1 } @annotationCols;
+    @cols = ( (sort {$a cmp $b} (grep { ! $isAnnotation{$_} } keys %varcount)), @annotationCols );
+  }
+  unless (@header) {
+    push @header, "fn" if ($fnflag);
+    push @header, "n"  if ($indexFlag);
+    for my $h ( map {(defined $map_label{$_}) ? $map_label{$_} : $_} @cols ) {
+      push @header, $h;
+    }
+    for my $s ( @header ) {
+      $s =~ s/ +/_/g;
+    }
+    print "@header\n"
+  }
+  warn("number of data points = ", scalar(@data), "\n") if ($verbose);
+  for my $n ( 0 .. $#data ) {
+    my %h = %{$data[$n]};
+    # missing values are output as "-"
+    my @output = ();
+    push @output, $fn if ($fnflag);
+    push @output, $n + $n0 if ($indexFlag);
+    for my $d ( map {(defined $_) ? $_ : "-"} @h{@cols}) {
+      push @output, $d;
+    }
+    print join(" ", @output), "\n";
+  }
+}
